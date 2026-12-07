@@ -1,13 +1,10 @@
-# Recopilador prudente de oportunidades y precios publicados en sitios web.
-# Solo usa HTTPS, respeta robots.txt y omite autenticacion, bloqueos y paginas dinamicas.
-
 `%||%` <- function(x, y) {
   if (is.null(x) || !length(x)) return(y)
   ausente <- tryCatch(all(is.na(x)), error = function(e) FALSE)
   if (isTRUE(ausente)) y else x
 }
 
-paquetes_requeridos <- c("httr", "xml2", "jsonlite", "digest")
+paquetes_requeridos <- c("httr", "xml2", "jsonlite", "digest", "curl")
 paquetes_faltantes <- paquetes_requeridos[
   !vapply(paquetes_requeridos, requireNamespace, logical(1), quietly = TRUE)
 ]
@@ -49,6 +46,7 @@ DIR_LOGS <- Sys.getenv("LA_PALA_LOG_DIR", file.path(RAIZ_PROYECTO, "logs"))
 ARCHIVO_CATALOGO <- Sys.getenv("LA_PALA_CATALOG_FILE", file.path(DIR_DATOS, "catalogo.json"))
 ARCHIVO_REGISTRO <- file.path(DIR_LOGS, "recoleccion.log")
 AGENTE_USUARIO <- Sys.getenv("LA_PALA_USER_AGENT", unset = "LaPalaBot/2.0 (contacto: administrador del proyecto)")
+AGENTE_ROBOTS <- tolower(sub("[/ ].*$", "", AGENTE_USUARIO))
 ESPERA_MINIMA <- suppressWarnings(as.numeric(Sys.getenv("LA_PALA_DELAY_SECONDS", unset = "8")))
 if (!is.finite(ESPERA_MINIMA) || ESPERA_MINIMA < 8) ESPERA_MINIMA <- 8
 TIEMPO_ESPERA_SEGUNDOS <- suppressWarnings(as.numeric(Sys.getenv("LA_PALA_TIMEOUT_SECONDS", unset = "12")))
@@ -58,7 +56,6 @@ PAGINAS_POR_FUENTE <- suppressWarnings(as.integer(Sys.getenv("LA_PALA_MAX_PAGES"
 if (is.na(PAGINAS_POR_FUENTE) || PAGINAS_POR_FUENTE < 1L) PAGINAS_POR_FUENTE <- 6L
 PAGINAS_POR_FUENTE <- min(20L, PAGINAS_POR_FUENTE)
 CATEGORIA_PRIORITARIA <- Sys.getenv("LA_PALA_CATEGORIA_PRIORITARIA", unset = "")
-# Consulta en línea: revisa solo las fuentes más relacionadas con una pregunta.
 MODO_CONSULTA <- identical(Sys.getenv("LA_PALA_MODO", unset = ""), "consulta")
 CONSULTA_ENLINEA <- Sys.getenv("LA_PALA_CONSULTA", unset = "")
 MAX_FUENTES_CONSULTA <- suppressWarnings(as.integer(Sys.getenv("LA_PALA_MAX_FUENTES_CONSULTA", unset = "6")))
@@ -70,6 +67,9 @@ dir.create(dirname(ARCHIVO_REGISTRO), recursive = TRUE, showWarnings = FALSE)
 ESPERAS_DOMINIO <- new.env(parent = emptyenv())
 REGLAS_ROBOTS <- new.env(parent = emptyenv())
 ESPERAS_ROBOTS <- new.env(parent = emptyenv())
+BUSCADOR <- new.env(parent = emptyenv())
+BUSCADOR$entorno <- NULL
+BUSCADOR$intentado <- FALSE
 
 registrar <- function(..., nivel = "INFO") {
   linea <- paste0(format(Sys.time(), "%Y-%m-%d %H:%M:%S"), " [", nivel, "] ", paste(..., collapse = ""))
@@ -81,8 +81,32 @@ registrar <- function(..., nivel = "INFO") {
   invisible(linea)
 }
 
-# as.Date() lanza ERROR (no warning) con cadenas no reconocidas; esto evita que
-# una sola fuente tumbe la recolección ("la cadena de caracteres no está en un formato estándar").
+if (!exists("registrar_falla", mode = "function")) {
+  registrar_falla <- function(contexto, error) {
+    detalle <- if (inherits(error, "condition")) conditionMessage(error) else as.character(error)
+    registrar(contexto, ": ", detalle, nivel = "ERROR")
+  }
+}
+
+normalizar_texto <- function(valor) {
+  valores <- as.character(unlist(valor, use.names = FALSE))
+  texto <- paste(valores[!is.na(valores)], collapse = " ")
+  texto <- suppressWarnings(iconv(texto, from = "", to = "ASCII//TRANSLIT", sub = ""))
+  if (length(texto) != 1L || is.na(texto)) texto <- ""
+  tolower(trimws(gsub("[[:space:]]+", " ", texto)))
+}
+
+if (!exists("terminos_consulta", mode = "function")) {
+  terminos_consulta <- function(consulta) {
+    t <- strsplit(gsub("[^a-z0-9 ]", " ", normalizar_texto(consulta)), " +")[[1L]]
+    unique(t[nchar(t) >= 3L])
+  }
+}
+
+if (!exists("coincide_termino", mode = "function")) {
+  coincide_termino <- function(termino, texto) grepl(termino, texto, fixed = TRUE)
+}
+
 fecha_segura <- function(valor) {
   valor <- as.character(valor)[1L]
   if (is.na(valor) || !grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}", valor)) return(as.Date(NA))
@@ -94,7 +118,40 @@ esta_vencida <- function(limite) {
   !is.na(fecha) && fecha < Sys.Date()
 }
 
-# Descarta menús de navegación, índices de sección y títulos vacíos que no son una oportunidad concreta.
+hora_publicada <- function(texto) {
+  vacio <- as.POSIXct(NA, tz = "UTC")
+  valor <- trimws(as.character(texto %||% ""))
+  if (!nzchar(valor)) return(vacio)
+  if (grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}", valor)) {
+    normal <- sub("Z$", "+0000", valor)
+    normal <- sub("([+-][0-9]{2}):([0-9]{2})$", "\\1\\2", normal)
+    resultado <- tryCatch(suppressWarnings(as.POSIXct(
+      normal, tz = "UTC",
+      tryFormats = c("%Y-%m-%dT%H:%M:%OS%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d")
+    )), error = function(e) vacio)
+    return(if (length(resultado) == 1L) resultado else vacio)
+  }
+  m <- regmatches(valor, regexec(
+    "([0-9]{1,2}) ([A-Za-z]{3}) ([0-9]{4}) ([0-9]{2}:[0-9]{2}(?::[0-9]{2})?)", valor, perl = TRUE
+  ))[[1L]]
+  if (length(m) != 5L) return(vacio)
+  meses <- c(jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12)
+  mes <- unname(meses[tolower(m[3L])])
+  if (is.na(mes)) return(vacio)
+  hora <- if (nchar(m[5L]) == 5L) paste0(m[5L], ":00") else m[5L]
+  resultado <- tryCatch(as.POSIXct(
+    sprintf("%04d-%02d-%02d %s", as.integer(m[4L]), as.integer(mes), as.integer(m[2L]), hora),
+    tz = "UTC", format = "%Y-%m-%d %H:%M:%S"
+  ), error = function(e) vacio)
+  if (length(resultado) != 1L || is.na(resultado)) return(vacio)
+  desfase <- regmatches(valor, regexec("([+-])([0-9]{2})([0-9]{2})\\s*$", valor, perl = TRUE))[[1L]]
+  if (length(desfase) == 4L) {
+    segundos <- as.numeric(desfase[3L]) * 3600 + as.numeric(desfase[4L]) * 60
+    resultado <- resultado - (if (identical(desfase[2L], "+")) segundos else -segundos)
+  }
+  resultado
+}
+
 TITULOS_DE_SECCION <- paste0(
   "^(inicio|home|buscar|busqueda|resultados|convocatorias?|noticias?|becas?|",
   "contratacion(es)?( menores| directas| en el extranjero)?|",
@@ -102,6 +159,7 @@ TITULOS_DE_SECCION <- paste0(
   "publicacion( omas)?|requisitos|marco normativo|compras publicas|",
   "adquisiciones?|empleos?|ofertas laborales?|transparencia|contacto|nosotros)$"
 )
+
 es_texto_util <- function(titulo, descripcion = "") {
   titulo_plano <- normalizar_texto(titulo)
   if (nchar(titulo_plano) < 10L || grepl(TITULOS_DE_SECCION, titulo_plano)) return(FALSE)
@@ -109,14 +167,6 @@ es_texto_util <- function(titulo, descripcion = "") {
   if (grepl("pasar al contenido|saltar al contenido|ir al contenido|skip to (main )?content|menu principal", substr(inicio, 1L, 120L))) return(FALSE)
   palabras_menu <- c("institucional", "historia", "mision y vision", "organigrama", "transparencia", "mapa del sitio", "directorio", "quienes somos", "politica de privacidad", "inicio")
   sum(vapply(palabras_menu, function(w) grepl(w, inicio, fixed = TRUE), logical(1))) < 4L
-}
-
-normalizar_texto <- function(valor) {
-  valores <- as.character(unlist(valor, use.names = FALSE))
-  texto <- paste(valores[!is.na(valores)], collapse = " ")
-  texto <- suppressWarnings(iconv(texto, from = "", to = "ASCII//TRANSLIT", sub = ""))
-  if (length(texto) != 1L || is.na(texto)) texto <- ""
-  tolower(trimws(gsub("[[:space:]]+", " ", texto)))
 }
 
 texto_seguro <- function(valor, por_defecto = "") {
@@ -145,16 +195,39 @@ partes_url <- function(url) {
   host <- if (length(host) && !is.na(host[[1L]])) tolower(trimws(as.character(host[[1L]]))) else ""
   ruta <- parsed$path %||% "/"
   ruta <- if (length(ruta) && !is.na(ruta[[1L]]) && nzchar(ruta[[1L]])) as.character(ruta[[1L]]) else "/"
-  list(esquema = esquema, host = host, ruta = ruta)
+  puerto <- suppressWarnings(as.integer(parsed$port %||% NA))
+  puerto <- if (length(puerto) == 1L && !is.na(puerto) && puerto > 0L) as.character(puerto) else ""
+  list(esquema = esquema, host = host, ruta = ruta, puerto = puerto)
+}
+
+ruta_consulta <- function(url) {
+  resto <- sub("^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*", "", url)
+  resto <- sub("#.*$", "", resto)
+  if (!nzchar(resto)) "/" else if (startsWith(resto, "?")) paste0("/", resto) else resto
+}
+
+host_privado <- function(host) {
+  if (identical(Sys.getenv("LA_PALA_PERMITIR_PRIVADOS", unset = "0"), "1")) return(FALSE)
+  host <- tolower(as.character(host))
+  host %in% c("localhost", "0.0.0.0", "::1") ||
+    grepl("\\.(local|internal|localhost)$", host) ||
+    grepl("^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)", host)
 }
 
 url_https_valida <- function(url) {
   partes <- partes_url(url)
   if (is.null(partes) || !nzchar(partes$host)) return(FALSE)
-  if (identical(partes$esquema, "https")) return(TRUE)
-  # Varios portales del Estado boliviano siguen sin HTTPS: se admite HTTP solo en dominios .bo.
-  identical(partes$esquema, "http") && grepl("\\.bo$", partes$host) &&
-    !identical(Sys.getenv("LA_PALA_PERMITIR_HTTP", unset = "1"), "0")
+  if (!partes$esquema %in% c("http", "https")) return(FALSE)
+  if (identical(partes$esquema, "http") && identical(Sys.getenv("LA_PALA_PERMITIR_HTTP", unset = "1"), "0")) return(FALSE)
+  if (grepl("^[a-z][a-z0-9+.-]*://[^/?#]*@", tolower(url))) return(FALSE)
+  !host_privado(partes$host)
+}
+
+clave_url <- function(url) {
+  url <- sub("#.*$", "", trimws(as.character(url)))
+  url <- sub("^https?://", "", tolower(url))
+  url <- sub("^www\\.", "", url)
+  sub("/+$", "", url)
 }
 
 mismo_dominio <- function(a, b) {
@@ -191,7 +264,6 @@ guardar_json <- function(valor, ruta) {
   if (!file.exists(temporal) || is.na(file.info(temporal)$size) || file.info(temporal)$size == 0) {
     stop("No se pudo generar el JSON temporal de ", basename(ruta), call. = FALSE)
   }
-  # En POSIX rename reemplaza atómicamente; Windows puede exigir mover antes el destino.
   if (file.rename(temporal, ruta)) return(invisible(TRUE))
   if (file.exists(respaldo)) unlink(respaldo)
   habia_destino <- file.exists(ruta)
@@ -217,8 +289,72 @@ leer_fuentes <- function() {
   }, fuentes)
 }
 
-# Proteccion de red/DNS (cuarentena, pausa global, freno de emergencia)
 source(file.path(RAIZ_PROYECTO, "scraping", "red_segura.R"), local = TRUE)
+
+ubicar_archivo_modulo <- function(nombre, variable) {
+  explicito <- Sys.getenv(variable, "")
+  candidatos <- c(explicito, file.path(RAIZ_PROYECTO, c(".", "scraping", "api", "backend", "server", "R", "src"), nombre))
+  candidatos <- candidatos[nzchar(candidatos) & file.exists(candidatos)]
+  if (length(candidatos)) return(normalizePath(candidatos[[1L]], winslash = "/"))
+  patron <- paste0("^", gsub(".", "\\.", nombre, fixed = TRUE), "$")
+  encontrados <- tryCatch(list.files(RAIZ_PROYECTO, pattern = patron, recursive = TRUE, full.names = TRUE), error = function(e) character())
+  encontrados <- encontrados[!grepl("node_modules|/\\.git/", encontrados)]
+  if (length(encontrados)) normalizePath(encontrados[[1L]], winslash = "/") else ""
+}
+
+cargar_buscador <- function() {
+  if (isTRUE(BUSCADOR$intentado)) return(BUSCADOR$entorno)
+  BUSCADOR$intentado <- TRUE
+  if (identical(Sys.getenv("LA_PALA_BUSCADOR", unset = "1"), "0")) return(NULL)
+  ruta <- ubicar_archivo_modulo("buscador.R", "LA_PALA_BUSCADOR_FILE")
+  if (!nzchar(ruta)) {
+    registrar("buscador.R no encontrado; se usa la seleccion basica de fuentes.", nivel = "WARN")
+    return(NULL)
+  }
+  entorno <- new.env(parent = globalenv())
+  ok <- tryCatch({
+    sys.source(ruta, envir = entorno, keep.source = FALSE)
+    all(vapply(c("lp_indexar", "lp_buscar", "lp_cargar_sinonimos"), function(f) is.function(entorno[[f]]), logical(1)))
+  }, error = function(e) {
+    registrar("No se pudo cargar buscador.R: ", conditionMessage(e), nivel = "WARN")
+    FALSE
+  })
+  if (!isTRUE(ok)) return(NULL)
+  BUSCADOR$entorno <- entorno
+  registrar("Buscador tolerante cargado desde ", ruta)
+  entorno
+}
+
+puntaje_busqueda_fuentes <- function(fuentes, consulta) {
+  cero <- numeric(length(fuentes))
+  if (!length(fuentes) || !nzchar(trimws(consulta))) return(cero)
+  b <- cargar_buscador()
+  if (is.null(b)) return(cero)
+  tryCatch({
+    tabla <- data.frame(
+      nombre = vapply(fuentes, function(f) texto_seguro(f$nombre, texto_seguro(f$url)), character(1)),
+      categoria = vapply(fuentes, function(f) texto_seguro(f$categoria), character(1)),
+      descripcion = vapply(fuentes, function(f) {
+        paste(texto_seguro(f$nota), texto_seguro(f$departamento), texto_seguro(f$ciudad),
+              sub("^https?://(www\\.)?", "", texto_seguro(f$url)))
+      }, character(1)),
+      stringsAsFactors = FALSE
+    )
+    tabla$fila <- seq_len(nrow(tabla))
+    sinonimos <- b$lp_cargar_sinonimos(file.path(DIR_DATOS, "sinonimos.csv"))
+    idx <- b$lp_indexar(tabla, cols = list(titulo = "nombre", rubro = "categoria", descripcion = "descripcion"), sinonimos = sinonimos)
+    res <- b$lp_buscar(consulta, idx, n = nrow(tabla))
+    pesos_nivel <- c(exacta = 12, parcial = 7, aproximada = 4, sin_filtro = 4)
+    base <- unname(pesos_nivel[as.character(res$nivel)])
+    if (!length(base) || is.na(base)) return(cero)
+    filas <- res$resultados$fila
+    cero[filas] <- base + 6 * pmax(0, res$resultados$.puntaje)
+    cero
+  }, error = function(e) {
+    registrar("Buscador tolerante omitido: ", conditionMessage(e), nivel = "WARN")
+    cero
+  })
+}
 
 obtener <- function(url, accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", intento = 1L) {
   if (!url_https_valida(url)) return(NULL)
@@ -230,7 +366,9 @@ obtener <- function(url, accept = "text/html,application/xhtml+xml,application/x
     demora_requerida <- if (exists(dominio, envir = ESPERAS_ROBOTS, inherits = FALSE)) {
       get(dominio, envir = ESPERAS_ROBOTS, inherits = FALSE)
     } else ESPERA_MINIMA
-    anterior <- if (exists(dominio, envir = ESPERAS_DOMINIO, inherits = FALSE)) get(dominio, envir = ESPERAS_DOMINIO) else 0
+    anterior <- if (exists(dominio, envir = ESPERAS_DOMINIO, inherits = FALSE)) {
+      get(dominio, envir = ESPERAS_DOMINIO)
+    } else as.POSIXct("1970-01-01", tz = "UTC")
     restante <- max(ESPERA_MINIMA, demora_requerida) - as.numeric(difftime(Sys.time(), anterior, units = "secs"))
     if (is.finite(restante) && restante > 0) Sys.sleep(restante)
     assign(dominio, Sys.time(), envir = ESPERAS_DOMINIO)
@@ -277,8 +415,10 @@ obtener <- function(url, accept = "text/html,application/xhtml+xml,application/x
 
     destino <- httr::headers(respuesta)[["location"]] %||% ""
     siguiente <- url_absoluta(destino, actual)
-    if (!nzchar(siguiente) || !mismo_dominio(inicial, siguiente)) {
-      registrar("Redirección descartada en ", actual, " -> ", if (nzchar(siguiente)) siguiente else destino, " (otro dominio o no HTTPS).", nivel = "ERROR")
+    degradacion <- nzchar(siguiente) && startsWith(actual, "https://") && startsWith(siguiente, "http://")
+    if (!nzchar(siguiente) || !mismo_dominio(inicial, siguiente) || degradacion) {
+      registrar("Redirección descartada en ", actual, " -> ", if (nzchar(siguiente)) siguiente else destino,
+                if (degradacion) " (baja de HTTPS a HTTP)." else " (otro dominio o URL no válida).", nivel = "ERROR")
       return(NULL)
     }
     actual <- siguiente
@@ -296,108 +436,162 @@ codigo_respuesta <- function(respuesta) {
   tryCatch(as.integer(httr::status_code(respuesta)), error = function(e) 0L)
 }
 
+agente_coincide <- function(valor) {
+  valor <- sub("/.*$", "", tolower(trimws(valor)))
+  nzchar(valor) && identical(valor, AGENTE_ROBOTS)
+}
+
+nuevo_grupo_robots <- function() {
+  list(agentes = character(), bloqueadas = character(), permitidas = character(), espera = 0)
+}
+
 parsear_robots <- function(texto) {
-  # RFC 9309: combina user-agent contiguos del mismo grupo y aplica
-  # las reglas del grupo si incluye "*" o el agente LaPalaBot.
-  bloques <- strsplit(gsub("\r", "", texto, fixed = TRUE), "\n[[:space:]]*\n", perl = TRUE)[[1L]]
-  resultado <- list(bloqueadas = character(), permitidas = character(), espera = 0, mapas = character())
-  for (bloque in bloques) {
-    lineas <- trimws(sub("#.*$", "", strsplit(bloque, "\n", fixed = TRUE)[[1L]]))
-    lineas <- lineas[nzchar(lineas)]
-    if (!length(lineas)) next
-    pares <- lapply(lineas, function(linea) {
-      partes <- strsplit(linea, ":", fixed = TRUE)[[1L]]
-      if (length(partes) < 2L) return(NULL)
-      list(clave = tolower(trimws(partes[1L])), valor = trimws(paste(partes[-1L], collapse = ":")))
-    })
-    pares <- Filter(Negate(is.null), pares)
-    agentes <- vapply(Filter(function(x) identical(x$clave, "user-agent"), pares),
-                      function(x) tolower(x$valor), character(1))
-    aplica <- length(agentes) > 0L &&
-      any(agentes == "*" | grepl("lapalabot", agentes, fixed = TRUE))
-    for (par in pares) {
-      if (par$clave == "sitemap" && url_https_valida(par$valor)) {
-        resultado$mapas <- c(resultado$mapas, par$valor)
-        next
+  texto <- substr(texto, 1L, 512000L)
+  texto <- sub("^\ufeff", "", gsub("\r\n?", "\n", texto))
+  lineas <- strsplit(texto, "\n", fixed = TRUE)[[1L]]
+  lineas <- trimws(sub("#.*$", "", lineas))
+  lineas <- lineas[nzchar(lineas)]
+
+  grupos <- list()
+  actual <- 0L
+  leyendo_agentes <- FALSE
+  mapas <- character()
+
+  for (linea in lineas) {
+    pos <- regexpr(":", linea, fixed = TRUE)
+    if (pos < 1L) next
+    clave <- gsub("[^a-z]", "", tolower(trimws(substr(linea, 1L, pos - 1L))))
+    valor <- trimws(substr(linea, pos + 1L, nchar(linea)))
+
+    if (clave == "sitemap") {
+      if (url_https_valida(valor)) mapas <- c(mapas, valor)
+      next
+    }
+
+    if (clave == "useragent") {
+      if (!leyendo_agentes || actual == 0L) {
+        grupos[[length(grupos) + 1L]] <- nuevo_grupo_robots()
+        actual <- length(grupos)
       }
-      if (!aplica) next
-      if (par$clave == "disallow" && nzchar(par$valor)) {
-        resultado$bloqueadas <- c(resultado$bloqueadas, par$valor)
-      } else if (par$clave == "allow" && nzchar(par$valor)) {
-        resultado$permitidas <- c(resultado$permitidas, par$valor)
-      } else if (par$clave == "crawl-delay") {
-        demora <- suppressWarnings(as.numeric(par$valor))
-        if (length(demora) == 1L && is.finite(demora) && demora >= 0) {
-          resultado$espera <- max(resultado$espera, demora)
-        }
+      grupos[[actual]]$agentes <- c(grupos[[actual]]$agentes, tolower(valor))
+      leyendo_agentes <- TRUE
+      next
+    }
+
+    if (actual == 0L) next
+    leyendo_agentes <- FALSE
+
+    if (clave == "disallow") {
+      if (nzchar(valor)) grupos[[actual]]$bloqueadas <- c(grupos[[actual]]$bloqueadas, valor)
+    } else if (clave == "allow") {
+      if (nzchar(valor)) grupos[[actual]]$permitidas <- c(grupos[[actual]]$permitidas, valor)
+    } else if (clave == "crawldelay") {
+      demora <- suppressWarnings(as.numeric(valor))
+      if (length(demora) == 1L && is.finite(demora) && demora >= 0) {
+        grupos[[actual]]$espera <- max(grupos[[actual]]$espera, demora)
       }
     }
   }
-  resultado$mapas <- unique(resultado$mapas)
-  resultado
+
+  especificos <- Filter(function(g) any(vapply(g$agentes, agente_coincide, logical(1))), grupos)
+  generales <- Filter(function(g) "*" %in% g$agentes, grupos)
+  elegidos <- if (length(especificos)) especificos else generales
+
+  list(
+    bloqueadas = as.character(unlist(lapply(elegidos, function(g) g$bloqueadas), use.names = FALSE)),
+    permitidas = as.character(unlist(lapply(elegidos, function(g) g$permitidas), use.names = FALSE)),
+    espera = max(0, unlist(lapply(elegidos, function(g) g$espera), use.names = FALSE)),
+    mapas = unique(mapas)
+  )
 }
 
 coincide_regla_robots <- function(ruta, patron) {
   if (!nzchar(patron)) return(FALSE)
   final_exacto <- endsWith(patron, "$")
   patron <- sub("\\$$", "", patron)
+  patron <- gsub("([.+?^|(){}\\[\\]\\\\])", "\\\\\\1", patron, perl = TRUE)
   patron <- gsub("*", ".*", patron, fixed = TRUE)
   expresion <- paste0("^", patron, if (final_exacto) "$" else "")
   isTRUE(tryCatch(grepl(expresion, ruta, perl = TRUE), error = function(e) FALSE))
 }
 
+longitud_regla <- function(patrones) {
+  if (!length(patrones)) return(-1L)
+  max(nchar(gsub("[*$]", "", patrones)))
+}
+
 regla_aplica <- function(ruta, bloqueadas, permitidas) {
-  coincide_bloqueo <- bloqueadas[vapply(bloqueadas, function(patron) coincide_regla_robots(ruta, patron), logical(1))]
-  coincide_permiso <- permitidas[vapply(permitidas, function(patron) coincide_regla_robots(ruta, patron), logical(1))]
-  if (!length(coincide_bloqueo)) return(TRUE)
-  if (!length(coincide_permiso)) return(FALSE)
-  max(nchar(gsub("[*$]", "", coincide_permiso))) >= max(nchar(gsub("[*$]", "", coincide_bloqueo)))
+  bloqueo <- bloqueadas[vapply(bloqueadas, coincide_regla_robots, logical(1), ruta = ruta)]
+  permiso <- permitidas[vapply(permitidas, coincide_regla_robots, logical(1), ruta = ruta)]
+  if (!length(bloqueo)) return(TRUE)
+  if (!length(permiso)) return(FALSE)
+  longitud_regla(permiso) >= longitud_regla(bloqueo)
+}
+
+obtener_robots <- function(parsed) {
+  esquemas <- unique(c(parsed$esquema, if (identical(parsed$esquema, "https")) "http" else "https"))
+  respuesta <- NULL
+  for (esquema in esquemas) {
+    con_puerto <- identical(esquema, parsed$esquema) && nzchar(parsed$puerto %||% "")
+    destino <- paste0(esquema, "://", parsed$host, if (con_puerto) paste0(":", parsed$puerto) else "", "/robots.txt")
+    respuesta <- obtener(destino, "text/plain,*/*")
+    if (!is.null(respuesta) && codigo_respuesta(respuesta) != 0L) break
+  }
+  respuesta
+}
+
+cargar_reglas_robots <- function(parsed, origen) {
+  respuesta <- obtener_robots(parsed)
+  codigo <- codigo_respuesta(respuesta)
+  estricto <- identical(Sys.getenv("LA_PALA_ROBOTS_ESTRICTO", unset = "0"), "1")
+  base <- list(demora = ESPERA_MINIMA, mapas = character(), bloqueadas = character(), permitidas = character())
+
+  if (!is.null(respuesta) && codigo >= 400L && codigo < 500L && !codigo %in% c(401L, 403L, 408L, 425L, 429L, 451L)) {
+    return(c(list(disponible = TRUE, estado = if (codigo == 404L) "sin_archivo_robots" else "robots_no_disponible_4xx"), base))
+  }
+  if (is.null(respuesta) || codigo == 0L || codigo >= 500L || codigo %in% c(401L, 403L, 429L) || codigo < 200L || codigo >= 300L) {
+    bloqueo_explicito <- codigo %in% c(401L, 403L, 429L)
+    continuar <- !estricto && !bloqueo_explicito
+    registrar("No se pudo verificar robots.txt en ", origen, " (HTTP ", codigo, ")",
+              if (continuar) "; se continúa con cautela." else ".", nivel = if (continuar) "WARN" else "ERROR")
+    return(c(list(
+      disponible = continuar,
+      estado = if (continuar) "no_verificable_continuar" else if (bloqueo_explicito) "bloqueado" else "no_verificable",
+      sin_respuesta = is.null(respuesta)
+    ), base))
+  }
+  parseadas <- parsear_robots(texto_respuesta(respuesta))
+  list(
+    disponible = TRUE,
+    estado = "robots_leido",
+    demora = max(ESPERA_MINIMA, parseadas$espera),
+    mapas = parseadas$mapas,
+    bloqueadas = parseadas$bloqueadas,
+    permitidas = parseadas$permitidas
+  )
 }
 
 revisar_robots <- function(url) {
   parsed <- partes_url(url)
-  if (is.null(parsed) || !nzchar(parsed$host)) return(list(permitido = FALSE, bloqueadas = character(), permitidas = character(), demora = ESPERA_MINIMA))
-  origen <- paste0(parsed$esquema, "://", parsed$host)
-  if (exists(origen, envir = REGLAS_ROBOTS, inherits = FALSE)) return(get(origen, envir = REGLAS_ROBOTS))
-  respuesta <- obtener(paste0(origen, "/robots.txt"), "text/plain,*/*")
-  codigo <- codigo_respuesta(respuesta)
-  if (!is.null(respuesta) && codigo >= 400L && codigo < 500L && !codigo %in% c(401L, 403L, 408L, 425L, 429L, 451L)) {
-    # RFC 9309 trata los 4xx ordinarios como robots.txt no disponible; se puede
-    # consultar la página pública. Auth, denegación explícita y rate limit siguen cerrados.
-    reglas <- list(permitido = TRUE, estado = if (codigo == 404L) "sin_archivo_robots" else "robots_no_disponible_4xx",
-                   demora = ESPERA_MINIMA, mapas = character(), bloqueadas = character(), permitidas = character())
-  } else if (is.null(respuesta) || codigo == 0L || codigo >= 500L || codigo %in% c(401L, 403L, 429L) || codigo < 200L || codigo >= 300L) {
-    estado <- if (codigo %in% c(401L, 403L)) "bloqueado" else "no_verificable"
-    # Una caída de red, un timeout o un 5xx en robots.txt NO es una prohibición explícita.
-    # Se continúa con cautela (una sola solicitud por página, sin reintentos). 401/403/429 siguen
-    # tratándose como bloqueo. Para volver al modo estricto: LA_PALA_ROBOTS_ESTRICTO=1.
-    continuar <- !identical(Sys.getenv("LA_PALA_ROBOTS_ESTRICTO", unset = "0"), "1") && !codigo %in% c(401L, 403L, 429L)
-    registrar("No se pudo verificar robots.txt en ", origen, " (HTTP ", codigo, if (is.null(respuesta)) "; sin respuesta: red, certificado TLS o redirección" else "", ")",
-              if (continuar) "; se continúa con cautela." else ".", nivel = if (continuar) "WARN" else "ERROR")
-    reglas <- list(permitido = continuar, estado = if (continuar) "no_verificable_continuar" else estado, sin_respuesta = is.null(respuesta),
-                   demora = ESPERA_MINIMA, mapas = character(), bloqueadas = character(), permitidas = character())
-  } else {
-    parseadas <- parsear_robots(texto_respuesta(respuesta))
-    ruta <- partes_url(url)$ruta
-    permitido <- regla_aplica(ruta, parseadas$bloqueadas, parseadas$permitidas)
-    reglas <- list(
-      permitido = permitido,
-      estado = if (permitido) "permitido" else "bloqueado",
-      demora = max(ESPERA_MINIMA, parseadas$espera, na.rm = TRUE),
-      mapas = parseadas$mapas,
-      bloqueadas = parseadas$bloqueadas,
-      permitidas = parseadas$permitidas
-    )
+  if (is.null(parsed) || !nzchar(parsed$host)) {
+    return(list(permitido = FALSE, disponible = FALSE, estado = "url_invalida", bloqueadas = character(), permitidas = character(), mapas = character(), demora = ESPERA_MINIMA))
   }
-  assign(origen, reglas, envir = REGLAS_ROBOTS)
-  assign(parsed$host, reglas$demora, envir = ESPERAS_ROBOTS)
+  origen <- paste0(parsed$esquema, "://", parsed$host, if (nzchar(parsed$puerto %||% "")) paste0(":", parsed$puerto) else "")
+  if (!exists(origen, envir = REGLAS_ROBOTS, inherits = FALSE)) {
+    reglas <- cargar_reglas_robots(parsed, origen)
+    assign(origen, reglas, envir = REGLAS_ROBOTS)
+    assign(parsed$host, reglas$demora, envir = ESPERAS_ROBOTS)
+  }
+  reglas <- get(origen, envir = REGLAS_ROBOTS)
+  permitido <- isTRUE(reglas$disponible) && regla_aplica(ruta_consulta(url), reglas$bloqueadas, reglas$permitidas)
+  reglas$permitido <- permitido
+  if (identical(reglas$estado, "robots_leido")) reglas$estado <- if (permitido) "permitido" else "bloqueado"
   reglas
 }
 
 permiso_url <- function(url, reglas) {
-  if (!isTRUE(reglas$permitido)) return(FALSE)
-  ruta <- partes_url(url)$ruta
-  regla_aplica(ruta, reglas$bloqueadas, reglas$permitidas)
+  if (!isTRUE(reglas$disponible %||% reglas$permitido)) return(FALSE)
+  regla_aplica(ruta_consulta(url), reglas$bloqueadas, reglas$permitidas)
 }
 
 patrones_categoria <- list(
@@ -435,8 +629,6 @@ enlaces_html <- function(documento, pagina, categoria) {
   }, character(1))
   keep <- vapply(seq_along(enlaces), function(i) {
     if (!nzchar(enlaces[i]) || !mismo_dominio(enlaces[i], pagina)) return(FALSE)
-    # Excluye recursos que no son publicaciones, pero acepta enlaces genéricos
-    # cuando el título/fecha/contexto del registro identifica una oportunidad.
     if (grepl("\\.(jpg|jpeg|png|gif|svg|css|js|zip|rar|7z)(\\?|$)", tolower(enlaces[i]))) return(FALSE)
     es_enlace_relevante(enlaces[i], paste(textos[i], contextos[i]), categoria)
   }, logical(1))
@@ -491,7 +683,7 @@ extraer_fecha_limite <- function(texto) {
   meses <- c(enero = "01", febrero = "02", marzo = "03", abril = "04", mayo = "05", junio = "06", julio = "07", agosto = "08", septiembre = "09", setiembre = "09", octubre = "10", noviembre = "11", diciembre = "12")
   if (grepl(" de (enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre) ", valor, ignore.case = TRUE)) {
     partes <- strsplit(valor, " +")[[1L]]
-    mes <- meses[[partes[3L]]]
+    mes <- meses[[tolower(partes[3L])]]
     fecha <- suppressWarnings(as.Date(sprintf("%04d-%s-%02d", as.integer(partes[5L]), mes, as.integer(partes[1L])), format = "%Y-%m-%d"))
     if (fecha_valida(fecha, partes[5L], mes, partes[1L])) return(as.character(fecha))
   }
@@ -643,19 +835,8 @@ extraer_oportunidad <- function(documento, fuente, pagina, texto_enlace = "") {
   categoria <- as.character(fuente$categoria %||% "convocatorias")
   plano <- normalizar_texto(paste(titulo, texto_enlace, cuerpo))
   if (grepl("captcha|access denied|acceso denegado|inicia sesion", plano)) return(NULL)
-  titulo_plano <- normalizar_texto(titulo)
-  titulos_de_seccion <- paste0(
-    "^(inicio|home|buscar|busqueda|resultados|convocatorias?|noticias?|becas?|",
-    "contratacion(es)?( menores| directas| en el extranjero)?|",
-    "licitacion(es)?( publicas?)?|programa anual de contrataciones|",
-    "publicacion( omas)?|requisitos|marco normativo|compras publicas|",
-    "adquisiciones?|empleos?|ofertas laborales?)$"
-  )
-  # No convertir páginas índice/sección en oportunidades individuales.
-  if (grepl(titulos_de_seccion, titulo_plano)) return(NULL)
   if (!es_texto_util(titulo, cuerpo)) return(NULL)
   fecha_limite <- extraer_fecha_limite(cuerpo)
-  # Una ficha real trae un plazo o términos propios de una convocatoria; si no, es una página informativa.
   senal <- grepl("plazo|presupuesto|cuce|requisitos|postul|pliego|terminos de referencia|remuneracion|objeto de (la )?contratacion|monto|vacante|inscripcion|cierre", plano)
   if (!nzchar(fecha_limite) && !senal) return(NULL)
   url_canonica <- sub("#.*$", "", pagina)
@@ -671,6 +852,7 @@ extraer_oportunidad <- function(documento, fuente, pagina, texto_enlace = "") {
     departamento = as.character(fuente$departamento %||% ""),
     fecha_publicacion = "",
     fecha_limite = fecha_limite,
+    fecha_limite_inferida = nzchar(fecha_limite),
     extraido_en = as.character(Sys.time()),
     verificado_en = as.character(Sys.time()),
     estado = if (esta_vencida(fecha_limite)) "vencida" else "abierta",
@@ -689,27 +871,20 @@ parsear_fecha_publicada <- function(texto) {
   if (!nzchar(valor)) return("")
   fecha_iso <- fecha_segura(valor)
   if (length(fecha_iso) == 1L && !is.na(fecha_iso)) return(as.character(fecha_iso))
-  # as.POSIXct() con tryFormats LANZA ERROR (no devuelve NA) si el texto no coincide con ningún formato.
-  hora <- tryCatch(suppressWarnings(as.POSIXct(
-    valor,
-    tz = "UTC",
-    tryFormats = c(
-      "%a, %d %b %Y %H:%M:%S %z",
-      "%a, %d %b %Y %H:%M:%S GMT",
-      "%Y-%m-%dT%H:%M:%OS%z",
-      "%Y-%m-%d %H:%M:%S"
-    )
-  )), error = function(e) as.POSIXct(NA))
+  hora <- hora_publicada(valor)
   if (length(hora) != 1L || is.na(hora)) return("")
   as.character(as.Date(hora, tz = "UTC"))
 }
 
-crear_oportunidad_fuente <- function(titulo, descripcion, url, fuente, publicada = "", limite = "", entidad = "", imagen_url = "") {
+crear_oportunidad_fuente <- function(titulo, descripcion, url, fuente, publicada = "", limite = "", entidad = "", imagen_url = "", limite_inferido = FALSE) {
   titulo <- limpiar_texto(titulo, 240L)
   descripcion <- limpiar_texto(descripcion, 1100L)
   if (!nzchar(titulo) || !url_https_valida(url) || !mismo_dominio(url, fuente$url)) return(NULL)
   if (!es_texto_util(titulo, descripcion)) return(NULL)
-  if (!nzchar(limite)) limite <- extraer_fecha_limite(descripcion)
+  if (!nzchar(limite)) {
+    limite <- extraer_fecha_limite(descripcion)
+    limite_inferido <- nzchar(limite)
+  }
   fecha_publicacion <- parsear_fecha_publicada(publicada)
   cuerpo_hash <- digest::digest(paste(normalizar_texto(titulo), normalizar_texto(descripcion)), algo = "sha256")
   list(
@@ -723,6 +898,7 @@ crear_oportunidad_fuente <- function(titulo, descripcion, url, fuente, publicada
     departamento = as.character(fuente$departamento %||% ""),
     fecha_publicacion = fecha_publicacion,
     fecha_limite = limite,
+    fecha_limite_inferida = isTRUE(limite_inferido) && nzchar(limite),
     extraido_en = as.character(Sys.time()),
     verificado_en = as.character(Sys.time()),
     estado = if (esta_vencida(limite)) "vencida" else "abierta",
@@ -781,9 +957,13 @@ oportunidades_de_json <- function(texto, fuente) {
   for (registro in registros) {
     if (!is.list(registro)) next
     enlace <- url_absoluta(valor_de(registro, c("url", "link", "enlace")), fuente$url)
-    fecha_limite <- valor_de(registro, c("fecha_limite", "deadline", "validThrough", "cierre"))
-    fecha_limite <- parsear_fecha_publicada(fecha_limite) %||% ""
-    if (!nzchar(fecha_limite)) fecha_limite <- extraer_fecha_limite(paste("fecha limite", valor_de(registro, c("fecha_limite", "deadline", "validThrough", "cierre"))))
+    limite_bruto <- valor_de(registro, c("fecha_limite", "deadline", "validThrough", "cierre"))
+    fecha_limite <- parsear_fecha_publicada(limite_bruto)
+    inferido <- FALSE
+    if (!nzchar(fecha_limite)) {
+      fecha_limite <- extraer_fecha_limite(paste("fecha limite", limite_bruto))
+      inferido <- nzchar(fecha_limite)
+    }
     oportunidad <- crear_oportunidad_fuente(
       valor_de(registro, c("titulo", "título", "title", "name", "nombre")),
       valor_de(registro, c("descripcion", "description", "summary", "resumen")),
@@ -792,7 +972,8 @@ oportunidades_de_json <- function(texto, fuente) {
       publicada = valor_de(registro, c("fecha_publicacion", "published_at", "datePublished", "fecha")),
       limite = fecha_limite,
       entidad = valor_de(registro, c("entidad", "organization", "organizacion", "company")),
-      imagen_url = valor_de(registro, c("imagen_url", "imagen", "image_url", "image", "thumbnail"))
+      imagen_url = valor_de(registro, c("imagen_url", "imagen", "image_url", "image", "thumbnail")),
+      limite_inferido = inferido
     )
     if (!is.null(oportunidad)) resultado[[length(resultado) + 1L]] <- oportunidad
   }
@@ -808,9 +989,13 @@ oportunidades_de_csv <- function(texto, fuente) {
     nombres <- vapply(names(registro), normalizar_texto, character(1))
     names(registro) <- nombres
     enlace <- url_absoluta(valor_de(registro, c("url", "link", "enlace")), fuente$url)
-    fecha_limite <- valor_de(registro, c("fecha limite", "deadline", "validthrough", "cierre"))
-    fecha_limite <- parsear_fecha_publicada(fecha_limite) %||% ""
-    if (!nzchar(fecha_limite)) fecha_limite <- extraer_fecha_limite(paste("fecha limite", valor_de(registro, c("fecha limite", "deadline", "validthrough", "cierre"))))
+    limite_bruto <- valor_de(registro, c("fecha limite", "deadline", "validthrough", "cierre"))
+    fecha_limite <- parsear_fecha_publicada(limite_bruto)
+    inferido <- FALSE
+    if (!nzchar(fecha_limite)) {
+      fecha_limite <- extraer_fecha_limite(paste("fecha limite", limite_bruto))
+      inferido <- nzchar(fecha_limite)
+    }
     oportunidad <- crear_oportunidad_fuente(
       valor_de(registro, c("titulo", "title", "name", "nombre")),
       valor_de(registro, c("descripcion", "description", "summary", "resumen")),
@@ -819,7 +1004,8 @@ oportunidades_de_csv <- function(texto, fuente) {
       publicada = valor_de(registro, c("fecha publicacion", "published at", "datepublished", "fecha")),
       limite = fecha_limite,
       entidad = valor_de(registro, c("entidad", "organization", "organizacion", "company")),
-      imagen_url = valor_de(registro, c("imagen url", "imagen", "image url", "image", "thumbnail"))
+      imagen_url = valor_de(registro, c("imagen url", "imagen", "image url", "image", "thumbnail")),
+      limite_inferido = inferido
     )
     if (!is.null(oportunidad)) resultado[[length(resultado) + 1L]] <- oportunidad
   }
@@ -834,25 +1020,23 @@ precios_de_registros <- function(registros, fuente) {
     precio <- suppressWarnings(as.numeric(precio_texto))
     producto <- valor_de(registro, c("producto", "product", "articulo", "item", "nombre"))
     if (!nzchar(producto) || length(precio) != 1L || !is.finite(precio) || precio <= 0) next
+    ciudad <- valor_de(registro, c("ciudad", "city"))
+    departamento <- valor_de(registro, c("departamento", "department"))
+    observado <- parsear_fecha_publicada(valor_de(registro, c("observado_en", "observed_at", "fecha")))
+    enlace <- url_absoluta(valor_de(registro, c("url", "link")), fuente$url)
     salida[[length(salida) + 1L]] <- list(
       producto = producto,
       precio = precio,
       moneda = valor_de(registro, c("moneda", "currency")),
       unidad = valor_de(registro, c("unidad", "unit")),
-      ciudad = valor_de(registro, c("ciudad", "city")) %||% as.character(fuente$ciudad %||% ""),
-      departamento = valor_de(registro, c("departamento", "department")) %||% as.character(fuente$departamento %||% ""),
-      observado_en = parsear_fecha_publicada(valor_de(registro, c("observado_en", "observed_at", "fecha"))) %||% as.character(Sys.Date()),
+      ciudad = if (nzchar(ciudad)) ciudad else as.character(fuente$ciudad %||% ""),
+      departamento = if (nzchar(departamento)) departamento else as.character(fuente$departamento %||% ""),
+      observado_en = if (nzchar(observado)) observado else as.character(Sys.Date()),
       fuente_id = as.character(fuente$id),
       fuente_nombre = as.character(fuente$nombre %||% ""),
-      fuente_url = url_absoluta(valor_de(registro, c("url", "link")), fuente$url) %||% as.character(fuente$url),
+      fuente_url = if (nzchar(enlace)) enlace else as.character(fuente$url),
       estado = "observado"
     )
-    ultimo <- salida[[length(salida)]]
-    if (!nzchar(ultimo$ciudad)) ultimo$ciudad <- as.character(fuente$ciudad %||% "")
-    if (!nzchar(ultimo$departamento)) ultimo$departamento <- as.character(fuente$departamento %||% "")
-    if (!nzchar(ultimo$observado_en)) ultimo$observado_en <- as.character(Sys.Date())
-    if (!nzchar(ultimo$fuente_url)) ultimo$fuente_url <- as.character(fuente$url)
-    salida[[length(salida)]] <- ultimo
   }
   salida
 }
@@ -904,15 +1088,14 @@ oportunidades_de_tabla <- function(documento, pagina, fuente) {
 
     textos_normalizados <- vapply(textos, normalizar_texto, character(1))
     genericas <- grepl("^(n[roº°.]?|estado|descargar|habilitados?|convocatoria|ver|detalle)$", textos_normalizados)
-    # Columnas que describen el tipo/estado del proceso (no su objeto) no sirven como título.
     etiquetas_tipo <- grepl("^(bienes|servicios|obras|consultoria|consultores?|contratacion(es)?( menor| directa| simple)*|licitacion( publica)?|en presentacion.*|abierta|cerrada|vigente|publicada)$", textos_normalizados)
     candidatos_titulo <- textos[!genericas & !etiquetas_tipo & nchar(textos) > 8L & nchar(textos) <= 280L & !grepl("^[0-9 ./-]+$", textos)]
-    # El objeto de la contratación suele ser el texto más descriptivo de la fila.
     titulo <- if (length(candidatos_titulo)) candidatos_titulo[which.max(nchar(candidatos_titulo))] else ""
     titulo <- sub("^[0-9]{6,}\\s+", "", titulo)
     if (!nzchar(titulo)) next
 
-    oportunidad <- crear_oportunidad_fuente(titulo, texto_fila, enlaces[1L], fuente, limite = extraer_fecha_limite(texto_fila))
+    limite <- extraer_fecha_limite(texto_fila)
+    oportunidad <- crear_oportunidad_fuente(titulo, texto_fila, enlaces[1L], fuente, limite = limite, limite_inferido = nzchar(limite))
     if (is.null(oportunidad)) next
     if (grepl("proceso concluido|convocatoria cerrada|plazo vencido|no vigente", plano)) {
       oportunidad$estado <- "cerrada"
@@ -922,8 +1105,6 @@ oportunidades_de_tabla <- function(documento, pagina, fuente) {
   resultado
 }
 
-# Listados en tarjetas (article/li/div repetidos), habituales en bolsas de empleo y agregadores de licitaciones.
-# Con fuente$lista = TRUE la página entera es un listado de la categoría y no se exige coincidir con palabras clave.
 oportunidades_de_tarjetas <- function(documento, pagina, fuente) {
   candidatos <- xml2::xml_find_all(documento, paste0(
     "//article[not(ancestor::nav or ancestor::header or ancestor::footer or ancestor::aside)] | ",
@@ -1001,8 +1182,6 @@ extraer_detalle_publicacion <- function(url, fuente, consulta = "", titulo_objet
   if (!isTRUE(reglas$permitido)) return(list(estado = "no_consultable", motivo = reglas$estado %||% "reglas_no_disponibles"))
   lectura <- leer_detalle(url, reglas, fuente)
   if (isTRUE(lectura$omitida)) return(list(estado = "no_consultable", motivo = lectura$motivo %||% "sin_respuesta"))
-  # Algunas fuentes enlazan a una página de búsqueda en vez de a la ficha.
-  # Sigue como máximo un enlace del mismo dominio que coincida con el título.
   titulo_norm <- normalizar_texto(titulo_objetivo)
   if (nzchar(titulo_norm) && length(lectura$enlaces)) {
     palabras_objetivo <- unique(strsplit(titulo_norm, " ")[[1L]])
@@ -1177,8 +1356,6 @@ recopilar_fuente <- function(fuente, publicar = function(oportunidades = list(),
     }
   }
 
-  # El mapa del sitio es un complemento cuando el listado ofrece pocos enlaces;
-  # evita repetir solicitudes costosas en portales con tablas ya completas.
   if (!lista_completa && length(enlaces) < min(3L, PAGINAS_POR_FUENTE)) {
     enlaces <- unique(c(enlaces, enlaces_mapa(url, reglas, categoria)))
   }
@@ -1209,23 +1386,24 @@ recopilar_fuente <- function(fuente, publicar = function(oportunidades = list(),
 }
 
 mezclar_oportunidades <- function(anteriores, nuevas) {
-  por_url <- list()
+  por_clave <- list()
   for (item in c(anteriores, nuevas)) {
     if (!is.list(item)) next
-    url <- sub("#.*$", "", as.character(item$url %||% ""))
+    url <- as.character(item$url %||% "")
     if (!nzchar(url)) next
-    if (!is.null(por_url[[url]])) {
-      previo <- por_url[[url]]
+    clave <- clave_url(url)
+    if (!is.null(por_clave[[clave]])) {
+      previo <- por_clave[[clave]]
       for (campo in names(item)) {
         valor <- item[[campo]]
         if (!is.null(valor) && length(valor) && !(is.character(valor) && !nzchar(valor[[1L]]))) previo[[campo]] <- valor
       }
-      por_url[[url]] <- previo
+      por_clave[[clave]] <- previo
     } else {
-      por_url[[url]] <- item
+      por_clave[[clave]] <- item
     }
   }
-  unname(por_url)
+  unname(por_clave)
 }
 
 mezclar_precios <- function(anteriores, nuevos) {
@@ -1264,7 +1442,7 @@ conservar_catalogo <- function(catalogo) {
   hoy <- Sys.Date()
   oportunidades <- lapply(catalogo$oportunidades %||% list(), function(item) {
     if (identical(item$categoria, "normativa")) return(item)
-    verificado <- suppressWarnings(as.POSIXct(item$verificado_en %||% item$extraido_en %||% "", tz = "UTC"))
+    verificado <- hora_publicada(as.character(item$verificado_en %||% item$extraido_en %||% ""))
     antiguedad_dias <- if (length(verificado) == 1L && !is.na(verificado)) {
       as.numeric(difftime(Sys.time(), verificado, units = "days"))
     } else Inf
@@ -1296,7 +1474,7 @@ conservar_catalogo <- function(catalogo) {
 escanear_noticias_bloqueos <- function(archivo_fuentes = ARCHIVO_FUENTES, max_por_medio = 40L) {
   registro <- leer_json(archivo_fuentes, list())
   fuentes <- Filter(function(x) is.list(x) && isTRUE(x$habilitada), registro$fuentes_noticias %||% list())
-  palabras <- "bloque|bloquo|paro(s)?|movilizad|movilizacion(es)?"
+  palabras <- "bloque|bloquo|\\bparos?\\b|movilizad|movilizacion(es)?"
   hallazgos <- list(); informes <- list()
   for (fuente in fuentes) {
     url <- texto_seguro(fuente$feed_url, fuente$url)
@@ -1327,7 +1505,7 @@ escanear_noticias_bloqueos <- function(archivo_fuentes = ARCHIVO_FUENTES, max_po
       if (!nzchar(href)) href <- xml2::xml_text(nodo_link)
       enlace <- url_absoluta(href, url)
       fecha_txt <- texto_seguro(xml2::xml_text(xml2::xml_find_first(entrada, "./*[local-name()='pubDate' or local-name()='published' or local-name()='updated' or local-name()='date']")))
-      fecha <- suppressWarnings(as.POSIXct(fecha_txt, tz = "UTC"))
+      fecha <- hora_publicada(fecha_txt)
       if (length(fecha) == 1L && !is.na(fecha) && as.numeric(difftime(Sys.time(), fecha, units = "hours")) > 72) next
       hallazgos[[length(hallazgos) + 1L]] <- list(medio = texto_seguro(fuente$nombre), titulo = limpiar_texto(titulo, 240L), resumen = limpiar_texto(descripcion, 700L), url = enlace, publicado_en = fecha_txt, palabras = regmatches(plano, gregexpr(palabras, plano, perl = TRUE))[[1L]])
       leidas <- leidas + 1L
@@ -1335,7 +1513,7 @@ escanear_noticias_bloqueos <- function(archivo_fuentes = ARCHIVO_FUENTES, max_po
     informes[[length(informes) + 1L]] <- list(medio = fuente$nombre, url = url, estado = "consultado", coincidencias = leidas)
   }
   if (length(hallazgos)) {
-    urls <- vapply(hallazgos, function(x) x$url, character(1))
+    urls <- vapply(hallazgos, function(x) clave_url(x$url), character(1))
     hallazgos <- hallazgos[!duplicated(urls)]
   }
   list(consultado_en = as.character(Sys.time()), ventana_horas = 72L, hallazgos = hallazgos, fuentes = informes)
@@ -1375,8 +1553,6 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
     categoria_coincide <- categoria_coincide[orden_prioridad]
     fuente_no_oficial <- fuente_no_oficial[orden_prioridad]
 
-    # Dentro de cada nivel de prioridad, rota por host para que un dominio con
-    # varias rutas no monopolice el comienzo del ciclo.
     alternar_por_host <- function(indices) {
       pendientes <- indices
       salida <- integer()
@@ -1402,13 +1578,14 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
     palabras_vacias <- c("de", "del", "la", "las", "el", "los", "en", "y", "o", "para", "por", "con", "un", "una", "que", "hay", "mas", "me", "mi", "quiero", "busco", "necesito", "como", "cuales", "cual", "antes", "fin", "mes")
     terminos <- unique(strsplit(gsub("[^a-z0-9 ]", " ", normalizar_texto(CONSULTA_ENLINEA)), " +")[[1L]])
     terminos <- terminos[nchar(terminos) >= 3L & !terminos %in% palabras_vacias]
-    puntaje_fuente <- vapply(fuentes, function(fuente) {
+    puntaje_basico <- vapply(fuentes, function(fuente) {
       texto <- normalizar_texto(paste(fuente$nombre, fuente$categoria, fuente$url, fuente$nota))
       coincidencias <- sum(vapply(terminos, function(t) grepl(t, texto, fixed = TRUE), logical(1)))
       coincidencias * 3 +
         (if (nzchar(CATEGORIA_PRIORITARIA) && identical(as.character(fuente$categoria), CATEGORIA_PRIORITARIA)) 4 else 0) +
         (if (isTRUE(fuente$oficial)) 1 else 0)
     }, numeric(1))
+    puntaje_fuente <- puntaje_basico + puntaje_busqueda_fuentes(fuentes, CONSULTA_ENLINEA)
     orden <- order(-puntaje_fuente, seq_along(fuentes))
     elegidas <- head(orden[puntaje_fuente[orden] > 0], MAX_FUENTES_CONSULTA)
     if (!length(elegidas)) elegidas <- head(orden, min(3L, length(orden)))
@@ -1423,6 +1600,7 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
   fuentes_completadas <- 0L
   fuente_actual <- "Preparando la revisión de fuentes"
   solicitudes_http <- 0L
+  ultimo_guardado <- Sys.time() - 3600
 
   informar_progreso <- function(completadas, fuente = "") {
     if (exists("actualizar_progreso_recoleccion", mode = "function", inherits = TRUE)) {
@@ -1457,7 +1635,9 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
     duracion_segundos = round(as.numeric(item$duracion_segundos %||% 0), 2),
     revisado_en = as.character(item$revisado_en %||% Sys.time())
   )
-  guardar_avance <- function(fuente, resultado = NULL) {
+  guardar_avance <- function(fuente, resultado = NULL, forzar = !is.null(resultado)) {
+    if (!forzar && as.numeric(difftime(Sys.time(), ultimo_guardado, units = "secs")) < 20) return(invisible(NULL))
+    ultimo_guardado <<- Sys.time()
     fuentes_parciales <- lapply(informes, resumir_fuente)
     if (!is.null(resultado)) fuentes_parciales <- c(fuentes_parciales, list(resumir_fuente(resultado)))
     parcial <- conservar_catalogo(list(
@@ -1470,15 +1650,13 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
     guardar_json(parcial, ARCHIVO_CATALOGO)
     invisible(parcial)
   }
-  # Evita insistir con barreras confirmadas; un robots.txt no verificable
-  # vuelve a probarse antes porque puede tratarse de una caída transitoria.
   barreras_persistentes <- c("requiere_javascript", "requiere_autenticacion", "bloqueada_por_el_portal", "robots.txt bloqueado")
   total_fuentes_ciclo <- length(fuentes)
   id_barrera_reciente <- vapply(fuentes, function(fuente) {
     previos <- Filter(function(item) identical(as.character(item$id %||% ""), as.character(fuente$id %||% "")), anterior$fuentes %||% list())
     if (!length(previos)) return(FALSE)
     previo <- previos[[length(previos)]]
-    fecha <- suppressWarnings(as.POSIXct(previo$revisado_en %||% "", tz = "UTC"))
+    fecha <- hora_publicada(as.character(previo$revisado_en %||% ""))
     texto <- paste(texto_seguro(previo$estado), texto_seguro(previo$motivo))
     barrera_confirmada <- any(vapply(barreras_persistentes, grepl, logical(1), x = texto, fixed = TRUE))
     robots_no_verificable <- grepl("robots.txt no_verificable", texto, fixed = TRUE)
@@ -1530,9 +1708,9 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
   }
 
   oportunidades <- mezclar_oportunidades(anteriores, nuevas)
-  claves_nuevas <- unique(vapply(nuevas, function(item) as.character(item$url %||% ""), character(1)))
+  claves_nuevas <- unique(vapply(nuevas, function(item) clave_url(item$url %||% ""), character(1)))
   pendientes <- which(!vapply(oportunidades, function(item) {
-    as.character(item$url %||% "") %in% claves_nuevas || identical(item$categoria, "normativa") ||
+    clave_url(item$url %||% "") %in% claves_nuevas || identical(item$categoria, "normativa") ||
       identical(texto_seguro(item$estado), "cerrada")
   }, logical(1)))
   if (length(pendientes) && !MODO_CONSULTA) {
