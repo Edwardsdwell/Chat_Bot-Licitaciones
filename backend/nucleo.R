@@ -233,6 +233,10 @@ fuentes_recomendadas <- function(categoria = "", limite = 3L) {
   ))
 }
 
+# Por defecto el chat NO lanza scraping al recibir mensajes: eso saturaba el DNS del equipo.
+# Para volver al comportamiento anterior: LA_PALA_SCRAPING_EN_PETICION=1
+scraping_en_peticion_permitido <- function() identical(Sys.getenv("LA_PALA_SCRAPING_EN_PETICION", unset = "0"), "1")
+
 iniciar_recoleccion_si_necesaria <- function(categoria = "") {
   dir.create(dirname(ARCHIVO_BLOQUEO_RECOLECCION), recursive = TRUE, showWarnings = FALSE)
   en_curso <- marca_reciente(ARCHIVO_BLOQUEO_RECOLECCION, 8, "hours")
@@ -777,7 +781,7 @@ RUTAS <- list(
       }
       if (isTRUE(resultado$detalle_solicitado)) return(resultado)
       if (!is.null(resultado$vista) || isTRUE(resultado$conversacional)) return(resultado)
-      worker <- iniciar_recoleccion_si_necesaria(resultado$categoria %||% "")
+      worker <- if (scraping_en_peticion_permitido()) iniciar_recoleccion_si_necesaria(resultado$categoria %||% "") else list(estado = "pausada", iniciado = FALSE)
       # Consulta en línea: sin coincidencias reales (o por petición expresa), revisa en vivo
       # las fuentes más relacionadas con la pregunta aunque la recolección diaria ya haya terminado.
       sin_coincidencia <- !length(resultado$oportunidades) || nzchar(texto_seguro(resultado$alternativa_reciente))
@@ -798,6 +802,7 @@ RUTAS <- list(
           en_cola = if (isTRUE(worker$en_linea)) "Preparando la consulta en línea de las fuentes más relacionadas." else "Estoy preparando la búsqueda en fuentes públicas.",
           completada = "La revisión de fuentes de hoy terminó.",
           fallida = "No pude actualizar la búsqueda ahora; puedes volver a intentarlo más tarde.",
+          pausada = "Muestro los datos guardados. La revisión en línea está desactivada en este equipo; puedes lanzarla manualmente desde el panel de actualización.",
           "La búsqueda no está disponible ahora; inténtalo de nuevo más tarde."
         )
       )

@@ -217,12 +217,16 @@ leer_fuentes <- function() {
   }, fuentes)
 }
 
+# Proteccion de red/DNS (cuarentena, pausa global, freno de emergencia)
+source(file.path(RAIZ_PROYECTO, "scraping", "red_segura.R"), local = TRUE)
+
 obtener <- function(url, accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", intento = 1L) {
   if (!url_https_valida(url)) return(NULL)
   inicial <- url
   actual <- url
   for (salto in seq_len(4L)) {
     dominio <- partes_url(actual)$host
+    if (!is.null(red_permitir(dominio))) return(NULL)
     demora_requerida <- if (exists(dominio, envir = ESPERAS_ROBOTS, inherits = FALSE)) {
       get(dominio, envir = ESPERAS_ROBOTS, inherits = FALSE)
     } else ESPERA_MINIMA
@@ -230,6 +234,7 @@ obtener <- function(url, accept = "text/html,application/xhtml+xml,application/x
     restante <- max(ESPERA_MINIMA, demora_requerida) - as.numeric(difftime(Sys.time(), anterior, units = "secs"))
     if (is.finite(restante) && restante > 0) Sys.sleep(restante)
     assign(dominio, Sys.time(), envir = ESPERAS_DOMINIO)
+    red_pausa_global()
     if (exists("informar_solicitud_recoleccion", mode = "function", inherits = TRUE)) {
       try(informar_solicitud_recoleccion(actual), silent = TRUE)
     }
@@ -239,7 +244,7 @@ obtener <- function(url, accept = "text/html,application/xhtml+xml,application/x
       httr::user_agent(AGENTE_USUARIO),
       httr::accept(accept),
       httr::timeout(TIEMPO_ESPERA_SEGUNDOS),
-      httr::config(followlocation = FALSE)
+      red_opciones_curl()
     ), error = function(e) e)
     transitorio <- inherits(respuesta, "error") || is.null(respuesta)
     if (inherits(respuesta, "error") && grepl(
@@ -247,8 +252,10 @@ obtener <- function(url, accept = "text/html,application/xhtml+xml,application/x
       conditionMessage(respuesta), ignore.case = TRUE
     )) {
       registrar("Fallo DNS en ", actual, ": ", conditionMessage(respuesta), nivel = "ERROR")
+      red_fallo_dns(dominio)
       return(NULL)
     }
+    if (!(inherits(respuesta, "error") || is.null(respuesta))) red_exito()
     if (transitorio && intento < 3L) {
       Sys.sleep(min(8, ESPERA_MINIMA * 2^(intento - 1L)))
       return(obtener(actual, accept, intento + 1L))
@@ -1342,6 +1349,9 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
   rm(list = ls(envir = ESPERAS_ROBOTS, all.names = TRUE), envir = ESPERAS_ROBOTS)
   inicio <- Sys.time()
   anterior <- leer_json(ARCHIVO_CATALOGO, list(oportunidades = list(), observaciones_precios = list(), fuentes = list()))
+  if (!red_iniciar_ciclo()) {
+    stop("Sin DNS/internet: no se intento la recoleccion (se conserva el catalogo actual).", call. = FALSE)
+  }
   fuentes <- leer_fuentes()
   if (length(fuentes)) {
     historial <- anterior$fuentes %||% list()
@@ -1482,6 +1492,10 @@ ejecutar_recoleccion_diaria <- function(fuentes_archivo = ARCHIVO_FUENTES, catal
   informar_progreso(length(pospuestas))
 
   for (indice_fuente in seq_along(fuentes)) {
+    if (red_abortada()) {
+      registrar("Ciclo interrumpido: ", RED$motivo, ". Quedaron ", length(fuentes) - indice_fuente + 1L, " fuentes sin revisar.", nivel = "ERROR")
+      break
+    }
     fuente <- fuentes[[indice_fuente]]
     fuentes_completadas <- length(pospuestas) + indice_fuente - 1L
     fuente_actual <- texto_seguro(fuente$nombre, fuente$url)

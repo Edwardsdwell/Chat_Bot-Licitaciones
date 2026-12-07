@@ -176,11 +176,13 @@ programar_siguiente_recoleccion <- function() {
 # En Render gratis el servicio se duerme y despierta continuamente: cada despertar lanzaba una
 # recolección completa (más de una hora de trabajo y mucha RAM). Con LA_PALA_RECOLECCION_AUTO=0
 # la app solo sirve el catálogo; la recolección corre en GitHub Actions (.github/workflows/recolectar.yml).
-if (!identical(Sys.getenv("LA_PALA_RECOLECCION_AUTO", unset = "1"), "0")) {
+# POR DEFECTO NO se recolecta al abrir la app (en un PC domestico eso satura el DNS).
+# Para reactivar el modo automatico: LA_PALA_RECOLECCION_AUTO=1
+if (identical(Sys.getenv("LA_PALA_RECOLECCION_AUTO", unset = "0"), "1")) {
   later::later(iniciar_recoleccion, delay = 5)
   programar_siguiente_recoleccion()
 } else {
-  message("Recolección automática desactivada (LA_PALA_RECOLECCION_AUTO=0).")
+  message("Recolección automática desactivada: la app solo sirve el catálogo guardado. Actualiza con el botón o con GitHub Actions.")
 }
 
 if (anfitrion %in% c("127.0.0.1", "localhost") &&
